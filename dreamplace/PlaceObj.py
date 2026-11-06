@@ -253,8 +253,18 @@ class PlaceObj(nn.Module):
                 params, placedb, self.data_collections)
             self.op_collections.pin_utilization_map_op = self.build_pin_utilization_map(
                 params, placedb, self.data_collections)
-            self.op_collections.nctugr_congestion_map_op = self.build_nctugr_congestion_map(
-                params, placedb, self.data_collections)
+            # NCTUgr is consulted only under adjust_nctugr_area_flag, and it needs the routing
+            # capacities a Bookshelf .route file supplies; a LEF/DEF design has none, so
+            # building it unconditionally crashed every routability run on LEF/DEF input.
+            if params.adjust_nctugr_area_flag:
+                if placedb.unit_horizontal_capacities is None:
+                    raise ValueError(
+                        "adjust_nctugr_area_flag needs per-layer routing capacities, which only "
+                        "a Bookshelf .route file supplies; this design has none")
+                self.op_collections.nctugr_congestion_map_op = self.build_nctugr_congestion_map(
+                    params, placedb, self.data_collections)
+            else:
+                self.op_collections.nctugr_congestion_map_op = None
             # adjust instance area with congestion map
             self.op_collections.adjust_node_area_op = self.build_adjust_node_area(
                 params, placedb, self.data_collections)
