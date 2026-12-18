@@ -338,7 +338,10 @@ bool TimingGangstaIO::buildTimerDB(GangstaTimer& sta) {
 	}
 
 	// Step 1: Elmore delay calculator (matches the HeteroSTA op's elmore default).
-	gangsta_set_delay_calculator(&sta, GANGSTA_DELAY_ELMORE);
+	if (!gangsta_set_delay_calculator(&sta, GANGSTA_DELAY_ELMORE)) {
+		dreamplacePrint(kERROR, "gangsta_set_delay_calculator failed: %s\n", gangsta_last_error(&sta));
+		return false;
+	}
 
 	// Step 2: Ingest the in-memory netlist (replaces NetlistDB + heterosta_set_netlistdb). The pointer
 	// arrays were materialized by create_interface_arrays() and stay alive in g_netlist_data.
@@ -358,8 +361,7 @@ bool TimingGangstaIO::buildTimerDB(GangstaTimer& sta) {
 
 	// Step 3: Flatten + build the timing graph.
 	gangsta_flatten(&sta);
-	gangsta_build_graph(&sta);
-	if (!gangsta_is_built(&sta)) {
+	if (!gangsta_build_graph(&sta) || !gangsta_is_built(&sta)) {
 		dreamplacePrint(kERROR, "gangsta_build_graph failed: %s\n", gangsta_last_error(&sta));
 		return false;
 	}
@@ -633,8 +635,9 @@ bool TimingGangstaIO::build_pin_maps(GangstaTimer& sta) {
 	size_t unmatched_d = 0;
 	for (size_t d = 0; d < num_d; ++d) if (d2g_[d] < 0) ++unmatched_d;
 
+	// Unmatched GangSTA pins are library pins the netlist leaves unconnected (no net, no position).
 	dreamplacePrint(kINFO, "Pin permutation built: dreamplace=%zu gangsta=%zu mapped=%zu "
-			"(unmatched dreamplace=%zu, unmatched gangsta=%zu)\n",
+			"(unmatched dreamplace=%zu, unconnected gangsta=%zu)\n",
 			num_d, num_g, mapped, unmatched_d, unmatched_g);
 	return unmatched_d == 0;
 }

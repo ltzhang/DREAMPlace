@@ -2,21 +2,23 @@ set(OP_NAME timing_gangsta)
 
 set(TARGET_NAME ${OP_NAME})
 
-# ---- GangSTA external STA engine (open-source; static lib + embedded-Tcl SDC parser) ----
-# PROJECT_SOURCE_DIR is the DREAMPlace root, which lives at <gangsta>/placement/DREAMPlace; the gangsta
-# repo root is two levels up. `placement` is a symlink that points OUTSIDE the gangsta tree, so resolving
-# it would land on the wrong root — collapse ".." textually (ABSOLUTE, no symlink resolution) to stay at
-# <gangsta>. Override -DGANGSTA_ROOT=... if the repo lives elsewhere.
+# ---- GangSTA STA engine (static library + embedded-Tcl SDC parser) ----
+# Standalone layout: DREAMPlace lives at <gangsta>/placement/DREAMPlace, so the gangsta root is two
+# levels up (collapsed textually: `placement` is a symlink out of the tree). Inside WiseSyn, DREAMPlace
+# is dependencies/dreamplace and the gangsta it uses is the one WiseASS pins,
+# dependencies/wiseass/dependencies/gangsta. Override with -DGANGSTA_ROOT=<path>.
 get_filename_component(GANGSTA_ROOT_DEFAULT "${PROJECT_SOURCE_DIR}/../.." ABSOLUTE)
+if(NOT EXISTS "${GANGSTA_ROOT_DEFAULT}/include/gangsta/gangsta.h")
+  get_filename_component(GANGSTA_ROOT_DEFAULT "${PROJECT_SOURCE_DIR}/../wiseass/dependencies/gangsta" ABSOLUTE)
+endif()
 set(GANGSTA_ROOT "${GANGSTA_ROOT_DEFAULT}" CACHE PATH "Path to the gangsta repo root (contains include/ and build/src/libgangsta.a)")
-find_library(GANGSTA_LIB NAMES gangsta HINTS "${GANGSTA_ROOT}/build/src" "${GANGSTA_ROOT}/build")
-# gangsta's vendored FLUTE (separate static archive — static libs don't bundle each other, so the
-# extension must link it explicitly for the Steiner RC symbols).
-find_library(GANGSTA_FLUTE_LIB NAMES gangsta_flute HINTS "${GANGSTA_ROOT}/build/src" "${GANGSTA_ROOT}/build")
-set(GANGSTA_FLUTE_LUT_DIR "${GANGSTA_ROOT}/third_party/flute/lut.ICCAD2015")
+find_library(GANGSTA_LIB NAMES gangsta HINTS "${GANGSTA_ROOT}/build/src" "${GANGSTA_ROOT}/build" NO_DEFAULT_PATH)
+# gangsta's FLUTE is a separate static archive (static libraries do not bundle each other).
+find_library(GANGSTA_FLUTE_LIB NAMES gangsta_flute HINTS "${GANGSTA_ROOT}/build/src" "${GANGSTA_ROOT}/build" NO_DEFAULT_PATH)
 find_library(GANGSTA_TCL_LIBRARY NAMES tcl8.6 tcl)  # gangsta's embedded-Tcl SDC parser dependency
-if(NOT (GANGSTA_LIB AND GANGSTA_FLUTE_LIB AND EXISTS "${GANGSTA_ROOT}/include/gangsta/gangsta.h" AND GANGSTA_TCL_LIBRARY))
-  message(FATAL_ERROR "timing_gangsta: GangSTA not found (lib=${GANGSTA_LIB} flute=${GANGSTA_FLUTE_LIB} tcl=${GANGSTA_TCL_LIBRARY} root=${GANGSTA_ROOT}); build gangsta (cmake --build build) or pass -DGANGSTA_ROOT")
+find_package(ZLIB)  # gangsta reads compressed Liberty/SPEF
+if(NOT (GANGSTA_LIB AND GANGSTA_FLUTE_LIB AND EXISTS "${GANGSTA_ROOT}/include/gangsta/gangsta.h" AND GANGSTA_TCL_LIBRARY AND ZLIB_FOUND))
+  message(FATAL_ERROR "timing_gangsta: GangSTA not found (lib=${GANGSTA_LIB} flute=${GANGSTA_FLUTE_LIB} tcl=${GANGSTA_TCL_LIBRARY} zlib=${ZLIB_FOUND} root=${GANGSTA_ROOT}); build gangsta (cmake --build build) or pass -DGANGSTA_ROOT")
 endif()
 message(STATUS "timing_gangsta: GangSTA ENABLED (${GANGSTA_LIB}, flute=${GANGSTA_FLUTE_LIB}, tcl=${GANGSTA_TCL_LIBRARY})")
 
@@ -85,9 +87,10 @@ endif()
 
 # GangSTA is a PIC static archive (libgangsta.a) + its vendored FLUTE archive + its embedded-Tcl SDC
 # dependency. Static-link all so the extension has no runtime .so dependency on gangsta.
-target_link_libraries(${TARGET_NAME}_cpp PRIVATE ${GANGSTA_LIB} ${GANGSTA_FLUTE_LIB} ${GANGSTA_TCL_LIBRARY})
-# Bake in the path to gangsta's vendored ICCAD-2015 FLUTE LUT so the op loads it at runtime.
-target_compile_definitions(${TARGET_NAME}_cpp PRIVATE GANGSTA_FLUTE_LUT_DIR="${GANGSTA_FLUTE_LUT_DIR}")
+target_link_libraries(${TARGET_NAME}_cpp PRIVATE ${GANGSTA_LIB} ${GANGSTA_FLUTE_LIB} ${GANGSTA_TCL_LIBRARY} ZLIB::ZLIB ${CMAKE_DL_LIBS})
+# Keep the archives' symbols local to the extension: a host that links gangsta itself (WiseSyn
+# embeds DREAMPlace) or loads another module carrying it must not bind to this copy, or this to it.
+target_link_options(${TARGET_NAME}_cpp PRIVATE "LINKER:--exclude-libs,libgangsta.a:libgangsta_flute.a")
 
 set_target_properties(${TARGET_NAME}_cpp PROPERTIES
     BUILD_RPATH "$ORIGIN"

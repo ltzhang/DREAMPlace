@@ -1,3 +1,7 @@
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include <utility>
 #include "timing_gs_cpp.h"
 #include "timing_gs_io_cpp.h"
 #include "place_io/src/PlaceDB.h"   
@@ -76,21 +80,40 @@ std::shared_ptr<TimerWrapper> _timing_io_forward_heterosta(const pybind11::list&
 
 DREAMPLACE_END_NAMESPACE
 
+namespace {
+// A refused GangSTA call raises in Python: the timing is stale until an update succeeds.
+void gangsta_check(GangstaTimer* sta, bool ok, const char* what) {
+    if (ok) return;
+    const char* e = gangsta_last_error(sta);
+    throw std::runtime_error(std::string("GangSTA ") + what + " failed: " + (e && e[0] ? e : "no reason given"));
+}
+// WNS/TNS per endpoint: NaN when nothing is constrained (GangSTA says false with no error),
+// an exception when the timing is stale.
+std::pair<float, float> endpoint_worst(GangstaTimer* sta, bool use_cuda) {
+    float wns = 0.f, tns = 0.f;
+    if (gangsta_report_wns_tns_endpoint_worst(sta, GANGSTA_MAX, &wns, &tns, use_cuda)) return {wns, tns};
+    const char* e = gangsta_last_error(sta);
+    if (e && e[0]) gangsta_check(sta, false, "report_wns_tns");
+    return {std::nanf(""), std::nanf("")};
+}
+}  // namespace
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // Bind TimerWrapper class instead of GangstaTimer directly
     pybind11::class_<DREAMPLACE_NAMESPACE::TimerWrapper, std::shared_ptr<DREAMPLACE_NAMESPACE::TimerWrapper>>(m, "Timer")
         // Core GangSTA functions 
         .def("reset", [](DREAMPLACE_NAMESPACE::TimerWrapper& wrapper) {
-            gangsta_reset(wrapper.get_raw_timer());
+            gangsta_check(wrapper.get_raw_timer(), gangsta_reset(wrapper.get_raw_timer()), "reset");
         }, "Keep liberty and clear all other data")
         
         .def("update_delay", [](DREAMPLACE_NAMESPACE::TimerWrapper& wrapper, bool use_cuda) {
-            gangsta_update_delay(wrapper.get_raw_timer(), use_cuda);
-        }, "Update arcs delay in parallel", pybind11::arg("use_cuda") = false)
+            gangsta_check(wrapper.get_raw_timer(), gangsta_update_delay(wrapper.get_raw_timer(), use_cuda),
+                          "update_delay");
+        }, "Full timing update (delays, slews, arrivals, required times)", pybind11::arg("use_cuda") = false)
         
         .def("update_arrivals", [](DREAMPLACE_NAMESPACE::TimerWrapper& wrapper, bool use_cuda) {
-            gangsta_update_arrivals(wrapper.get_raw_timer(), use_cuda);
-        }, "Update pin arrival times and required arrival times", pybind11::arg("use_cuda") = false)
+            (void)wrapper; (void)use_cuda;  // update_delay already propagates arrivals and requireds
+        }, "No-op kept for HeteroSTA parity; update_delay is the full update", pybind11::arg("use_cuda") = false)
         
         
         // Add endpoint-related bindings
@@ -99,12 +122,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             if (buf.ndim != 1) {
                 throw std::runtime_error("is_endpoint array must be 1-dimensional");
             }
-            gangsta_get_is_endpoint(wrapper.get_raw_timer(), static_cast<bool*>(buf.ptr));
+            if (static_cast<size_t>(buf.shape[0]) < gangsta_num_pins(wrapper.get_raw_timer()))
+                throw std::runtime_error("is_endpoint array is shorter than the timer's pin count");
+            gangsta_check(wrapper.get_raw_timer(),
+                          gangsta_get_is_endpoint(wrapper.get_raw_timer(), static_cast<bool*>(buf.ptr)),
+                          "get_is_endpoint");
         }, "Get endpoint status for all pins", pybind11::arg("is_endpoint"))
         
         .def("count_endpoints", [](DREAMPLACE_NAMESPACE::TimerWrapper& wrapper, size_t num_pins) -> size_t {
-            std::vector<uint8_t> is_endpoint(num_pins, 0);
-            gangsta_get_is_endpoint(wrapper.get_raw_timer(), reinterpret_cast<bool*>(is_endpoint.data()));
+            (void)num_pins;  // sized from the timer: a short caller count would overflow the buffer
+            std::vector<uint8_t> is_endpoint(gangsta_num_pins(wrapper.get_raw_timer()), 0);
+            gangsta_check(wrapper.get_raw_timer(),
+                          gangsta_get_is_endpoint(wrapper.get_raw_timer(), reinterpret_cast<bool*>(is_endpoint.data())),
+                          "get_is_endpoint");
             return std::count(is_endpoint.begin(), is_endpoint.end(), 1);
         }, "Count total number of endpoints", pybind11::arg("num_pins"))
         
@@ -177,41 +207,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             pybind11::arg("args"), pybind11::arg("placedb"), pybind11::arg("dreamplace_mappings"));
     
     m.def("report_wns_tns", [](DREAMPLACE_NAMESPACE::TimerWrapper& wrapper, bool use_cuda) {
-            float wns, tns;
-            
-            // Add debug information about timing state
-            GangstaTimer* sta = wrapper.get_raw_timer();
-            
-            bool success = gangsta_report_wns_tns_endpoint_worst(sta, GANGSTA_MAX, &wns, &tns, use_cuda);  // setup mode
-            
-            if (success) {
-                DREAMPLACE_NAMESPACE::dreamplacePrint(DREAMPLACE_NAMESPACE::kDEBUG, "WNS/TNS Report: WNS=%.3f, TNS=%.3f (gpu=%s)\n", 
-                               wns, tns, use_cuda ? "true" : "false");
-                
-                if (wns == 0.0f && tns == 0.0f) {
-                    DREAMPLACE_NAMESPACE::dreamplacePrint(DREAMPLACE_NAMESPACE::kWARN, "WNS/TNS=0 - check SDC constraints\n");
-                }
-                
-                return std::make_tuple(wns, tns);
-            } else {
-                DREAMPLACE_NAMESPACE::dreamplacePrint(DREAMPLACE_NAMESPACE::kERROR, "Failed to query WNS/TNS from GangSTA\n");
-                return std::make_tuple(std::nanf(""), std::nanf(""));
-            }
-        }, "Report WNS and TNS", pybind11::arg("wrapper"), pybind11::arg("use_cuda") = false);
+            const auto [wns, tns] = endpoint_worst(wrapper.get_raw_timer(), use_cuda);
+            if (std::isnan(wns))
+                DREAMPLACE_NAMESPACE::dreamplacePrint(DREAMPLACE_NAMESPACE::kWARN, "GangSTA: no constrained endpoint - check the SDC\n");
+            return std::make_tuple(wns, tns);
+        }, "Report WNS and TNS (endpoint-worst; NaN when nothing is constrained)", pybind11::arg("wrapper"), pybind11::arg("use_cuda") = false);
 
     m.def("report_wns", [](DREAMPLACE_NAMESPACE::TimerWrapper& wrapper, bool use_cuda) {
-            float wns, tns;
-            if (gangsta_report_wns_tns_endpoint_worst(wrapper.get_raw_timer(), GANGSTA_MAX, &wns, &tns, use_cuda)) {
-                return wns;
-            }
-            return std::nanf("");
-        }, "Report WNS");
+            return endpoint_worst(wrapper.get_raw_timer(), use_cuda).first;
+        }, "Report WNS", pybind11::arg("wrapper"), pybind11::arg("use_cuda") = false);
 
     m.def("report_tns", [](DREAMPLACE_NAMESPACE::TimerWrapper& wrapper, bool use_cuda) {
-            float wns, tns;
-            if (gangsta_report_wns_tns_endpoint_worst(wrapper.get_raw_timer(), GANGSTA_MAX, &wns, &tns, use_cuda)) {
-                return tns;
-            }
-            return std::nanf("");
-        }, "Report TNS");
+            return endpoint_worst(wrapper.get_raw_timer(), use_cuda).second;
+        }, "Report TNS", pybind11::arg("wrapper"), pybind11::arg("use_cuda") = false);
 }

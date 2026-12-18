@@ -6,9 +6,22 @@
 #include <chrono>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 DREAMPLACE_BEGIN_NAMESPACE
+
+namespace {
+// A refused GangSTA call leaves the timing stale (every later readback refuses too), so the
+// placer must stop rather than weight nets from old or empty slacks. pybind11 turns this into a
+// Python RuntimeError.
+[[noreturn]] void gangsta_fail(GangstaTimer& sta, const char* what) {
+	const char* e = gangsta_last_error(&sta);
+	throw std::runtime_error(std::string("GangSTA ") + what + " failed: " +
+			(e && e[0] ? e : "no reason given"));
+}
+}  // namespace
 
 #ifdef CUDA_FOUND
 // Forward declaration of CUDA launcher
@@ -58,30 +71,35 @@ int timingHeterostaCppLauncher(
 		int ignore_net_degree, bool use_cuda){
 	dreamplacePrint(kINFO, "GangSTA launcher started\n");
 
-	// Seam C.5: convert per-micron R/C into GangSTA's ff / kohm per DEF-unit distance. The 1e3 / 1e-15
-	// factors take ohm->kohm and F->ff; dividing by unit_to_micron rescales "per micron" into "per DEF
-	// coordinate unit" so a Manhattan distance in DEF units yields ff/kohm. (GangSTA's extract_rc star
-	// model expects exactly ff/kohm, matching HeteroSTA's canonical units here — no extra scaling.)
-	double unit_to_micron = scale_factor * def_unit;
-	double res_unit = 1e3;
-	double cap_unit = 1e-15;
-	double rf = static_cast<double>(wire_resistance_per_micron) / res_unit;
-	double cf = static_cast<double>(wire_capacitance_per_micron) / cap_unit;
-	double unit_cap_xy = cf / unit_to_micron;
-	double unit_res_xy = rf / unit_to_micron;
+	// Seam C.5: GangSTA's placement RC takes coordinates in microns (FLUTE quantizes them at 1 nm
+	// and refuses past 2^30 nm) and wire R/C per micron in kohm / ff. The 1e3 / 1e-15 factors take
+	// ohm->kohm and F->ff; unit_to_micron converts DREAMPlace's scaled DEF coordinates to microns.
+	const double unit_to_micron = scale_factor * def_unit;
+	if (!(unit_to_micron > 0))
+		throw std::runtime_error("GangSTA timing: non-positive DEF unit or scale factor");
+	const double res_unit = 1e3;
+	const double cap_unit = 1e-15;
+	const double unit_cap_xy = static_cast<double>(wire_capacitance_per_micron) / cap_unit;
+	const double unit_res_xy = static_cast<double>(wire_resistance_per_micron) / res_unit;
 
 	auto beg = std::chrono::steady_clock::now();
 	(void) use_cuda;  // GangSTA path is CPU-only; coords arrive as host floats.
 
-	// Seam C.4: gather per-pin coords into GangSTA pin order (xs_g[g] = x[ g2d[g] ]).
+	// Seam C.4: gather per-pin coords into GangSTA pin order (xs_g[g] = x[ g2d[g] ]), in microns.
+	// The op hands GangSTA every connected pin by name (build_pin_maps refuses a DREAMPlace pin
+	// GangSTA lacks), so a GangSTA pin with no DREAMPlace twin is a library pin the netlist leaves
+	// unconnected: it is on no net and its position is never read.
 	const size_t num_g = gangsta_num_pins(&sta);
+	if (TimingGangstaIO::g2d_.size() != num_g)
+		throw std::runtime_error("GangSTA timing: pin map is stale (rebuild the timer after the netlist)");
 	std::vector<float> xs_g(num_g, 0.0f), ys_g(num_g, 0.0f);
 	for (size_t g = 0; g < num_g; ++g) {
-		int32_t d = (g < TimingGangstaIO::g2d_.size()) ? TimingGangstaIO::g2d_[g] : -1;
-		if (d >= 0 && static_cast<size_t>(d) < num_pins) {
-			xs_g[g] = static_cast<float>(x[d]);
-			ys_g[g] = static_cast<float>(y[d]);
-		}
+		const int32_t d = TimingGangstaIO::g2d_[g];
+		if (d < 0) continue;
+		if (static_cast<size_t>(d) >= num_pins)
+			throw std::runtime_error("GangSTA timing: pin map points past the position tensor");
+		xs_g[g] = static_cast<float>(x[d] / unit_to_micron);
+		ys_g[g] = static_cast<float>(y[d] / unit_to_micron);
 	}
 
 	dreamplacePrint(kINFO, "extract rc from placement (gangsta pins=%zu)...\n", num_g);
@@ -89,41 +107,33 @@ int timingHeterostaCppLauncher(
 	const uint32_t flute_accuracy = 8;
 	const float pdr_alpha = 0.3f;
 	const uint8_t use_flute_or_pdr = 0;  // 0 = FLUTE Steiner (matches OpenTimer/HeteroSTA)
-	// Load the FLUTE rectilinear-Steiner LUT once (idempotent) so gangsta builds the SAME RC topology
-	// the reference timers do. GANGSTA_FLUTE_LUT_DIR is baked in at build time from GANGSTA_ROOT.
-#ifdef GANGSTA_FLUTE_LUT_DIR
-	static const bool flute_lut_ready = gangsta_load_flute_lut(
-			GANGSTA_FLUTE_LUT_DIR "/POWV9.dat", GANGSTA_FLUTE_LUT_DIR "/POST9.dat");
-	if (!flute_lut_ready)
-		dreamplacePrint(kWARN, "gangsta FLUTE LUT not found at %s; RC extraction will fail\n",
-				GANGSTA_FLUTE_LUT_DIR);
-#endif
+	// FLUTE's Steiner tables (POWV9/POST9) are embedded in GangSTA, so nothing is loaded here.
 	// Zero the wire R/C of high-fanout nets (the clock), exactly as the OpenTimer reference does, so a
 	// propagated clock net does not get spurious interconnect delay.
 	gangsta_set_rc_ignore_net_degree(&sta, ignore_net_degree);
-	gangsta_extract_rc_from_placement(&sta, xs_g.data(), ys_g.data(),
+	if (!gangsta_extract_rc_from_placement(&sta, xs_g.data(), ys_g.data(),
 			static_cast<float>(unit_cap_xy), static_cast<float>(unit_cap_xy),
 			static_cast<float>(unit_res_xy), static_cast<float>(unit_res_xy),
-			via_res, flute_accuracy, pdr_alpha, use_flute_or_pdr, /*use_gpu=*/false);
-	if (const char* e = gangsta_last_error(&sta); e && e[0]) {
-		dreamplacePrint(kWARN, "extract_rc_from_placement: %s\n", e);
-	}
+			via_res, flute_accuracy, pdr_alpha, use_flute_or_pdr, /*use_gpu=*/false))
+		gangsta_fail(sta, "extract_rc_from_placement");
 
 	// Debug: dump the synthesized FLUTE placement RC once to GANGSTA_WRITE_SPEF, so the EXACT RC
 	// gangsta times can be fed to an external oracle (OpenSTA/OpenTimer) for a matched-RC differential.
 	// Overwrite each pass so the final file corresponds to the final reported placement (matched RC).
 	if (const char* sp = std::getenv("GANGSTA_WRITE_SPEF")) {
-		gangsta_write_spef(&sta, sp); dreamplacePrint(kINFO, "wrote SPEF %s\n", sp);
+		if (!gangsta_write_spef(&sta, sp)) gangsta_fail(sta, "write_spef");
+		dreamplacePrint(kINFO, "wrote SPEF %s\n", sp);
 	}
 
-	gangsta_update_delay(&sta, false);
-	gangsta_update_arrivals(&sta, false);
+	// update_delay is the whole timing update (delays, slews, arrivals, required times).
+	if (!gangsta_update_delay(&sta, false)) gangsta_fail(sta, "update_delay");
 	dreamplacePrint(kINFO, "finish state updates...\n");
 
 	// Report pin slacks in GangSTA order, then scatter back to DREAMPlace pin order (seam C.4).
 	if (slacks_rf != nullptr) {
 		std::vector<float> sg(num_g * 2, 0.0f);
-		gangsta_report_slacks(&sta, GANGSTA_MAX, reinterpret_cast<float(*)[2]>(sg.data()), false);
+		if (!gangsta_report_slacks(&sta, GANGSTA_MAX, reinterpret_cast<float(*)[2]>(sg.data()), false))
+			gangsta_fail(sta, "report_slacks");
 		for (size_t d = 0; d < num_pins; ++d) {
 			int32_t g = (d < TimingGangstaIO::d2g_.size()) ? TimingGangstaIO::d2g_[d] : -1;
 			if (g >= 0 && static_cast<size_t>(g) < num_g) {
@@ -212,17 +222,23 @@ void updateNetWeightCppLauncher(
 		int ignore_net_degree, 
 		int num_threads) {
 
-	// Get WNS/TNS from GangSTA (setup / max corner).
+	// WNS from GangSTA (setup / max corner), counted per endpoint like the reported metric. No
+	// constrained endpoint (false with an empty error) leaves WNS 0, so no net gets weighted; stale
+	// timing (false with an error) stops the placer.
 	float wns = 0.f, tns = 0.f;
-	bool success = gangsta_report_wns_tns(&sta, GANGSTA_MAX, &wns, &tns, false);
-	(void) success;
+	if (!gangsta_report_wns_tns_endpoint_worst(&sta, GANGSTA_MAX, &wns, &tns, false)) {
+		const char* e = gangsta_last_error(&sta);
+		if (e && e[0]) gangsta_fail(sta, "report_wns_tns");
+		wns = tns = 0.f;
+	}
 
 	// Get pin slacks in GangSTA order, then scatter to DREAMPlace pin order (seam C.4) so the
 	// flat_netpin-indexed net loop below reads the right slack per pin.
 	const size_t num_g = gangsta_num_pins(&sta);
 	static std::vector<float> slack_g;
 	if (slack_g.size() < num_g * 2) slack_g.resize(num_g * 2);
-	gangsta_report_slacks(&sta, GANGSTA_MAX, reinterpret_cast<float(*)[2]>(slack_g.data()), false);
+	if (!gangsta_report_slacks(&sta, GANGSTA_MAX, reinterpret_cast<float(*)[2]>(slack_g.data()), false))
+		gangsta_fail(sta, "report_slacks");
 
 	static std::vector<float> slack_data;
 	if (slack_data.size() < static_cast<size_t>(num_pins) * 2) slack_data.resize(static_cast<size_t>(num_pins) * 2);

@@ -11,15 +11,22 @@ HeteroSTA calls remapped to GangSTA (no license; GangSTA is open-source).
 
 ## Build
 
-The op statically links `libgangsta.a` (PIC) + its embedded-Tcl SDC dependency. CMake locates the
-gangsta repo from `<gangsta>/placement/DREAMPlace/../..`; override with `-DGANGSTA_ROOT=<path>` if the
-repo lives elsewhere. Build gangsta first (`cmake --build <gangsta>/build`), then build this op:
+The op statically links `libgangsta.a`, its FLUTE archive, Tcl and zlib, and keeps their symbols
+local to the extension. CMake finds gangsta at `<gangsta>/placement/DREAMPlace/../..` (standalone) or,
+inside WiseSyn, at `dependencies/wiseass/dependencies/gangsta`; override with `-DGANGSTA_ROOT=<path>`.
+Build gangsta first, then configure DREAMPlace with `-DDREAMPLACE_ENABLE_GANGSTA=ON`.
 
-```bash
-cd <gangsta>/placement/DREAMPlace/build
-cmake . -DGANGSTA_ROOT=<gangsta>
-cmake --build . --target timing_gangsta_cpp -j   # then `make install` (or copy the .so + *.py)
-```
+## Contract with GangSTA (current C API)
+
+- Every call that can fail is checked. A refused RC extraction, timing update or slack readback
+  raises `RuntimeError` in Python instead of letting the placer weight nets from stale timing;
+  `report_wns`/`report_tns` return NaN only when no endpoint is constrained.
+- `update_delay` is the whole timing update; `update_arrivals` is a kept no-op.
+- Placement coordinates go to `gangsta_extract_rc_from_placement` in microns with R/C per micron:
+  FLUTE quantizes at 1 nm and refuses coordinates past 2^30 nm, which raw DEF units overflow on
+  large dies. FLUTE's tables are embedded in GangSTA; nothing is loaded.
+- GangSTA creates every library pin of a cell; pins the netlist leaves unconnected have no
+  DREAMPlace twin and no net, so they get no position (`superblue4`: 7073 such pins).
 
 ## What was implemented (vs the HeteroSTA scaffold)
 
@@ -108,14 +115,15 @@ The DREAMPlace binding now calls `gangsta_report_wns_tns_endpoint_worst`, preser
 per-rise/fall C API for MCMM and standalone users while matching OpenTimer's DREAMPlace metric.
 
 Clean no-legalization checkpoint on `iccad2015.ot/superblue4`, deterministic placement, first timing
-feedback at iteration 510 (same `.v`/`.lef`/`.def`/Liberty/`.sdc`):
+feedback at iteration 510 (same `.v`/`.lef`/`.def`/Liberty/`.sdc`), re-run 2026-12-18 on the current
+GangSTA:
 
-| timer | WNS | TNS |
-|---|---:|---:|
-| GangSTA | −18.657713 | −271.410240 |
-| OpenTimer | −18.979207 | −174.001920 |
+| timer | WNS | TNS | timing step |
+|---|---:|---:|---:|
+| GangSTA | −16.822268 | −199.358680 | 3.7 s |
+| OpenTimer | −19.550652 | −170.821320 | 7.3 s |
 
-WNS now agrees within ~2%, and TNS is the same endpoint-counted quantity. The remaining TNS delta is
+WNS agrees within 14% and TNS within 17%; both are the same endpoint-counted quantity. The remaining TNS delta is
 expected from independent delay/RC and path-criticality models, not from DREAMPlace integration
 plumbing. In the legalize-enabled 6-iteration diagnostic, the post-legalization point is much less
 stable (`GangSTA −144.724/−14850.186`, OpenTimer −1010.791/−64728.689 for WNS/TNS), so the
