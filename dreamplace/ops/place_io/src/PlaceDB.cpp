@@ -663,8 +663,9 @@ void PlaceDB::add_def_net(DefParser::Net const& n) {
     }
     Node& node = m_vNode[nodeId];
 
-    // create and add pin
-    addPin(n.vNetPin[i].second, net, node);
+    // create and add pin, named instance:pin like a Verilog one; an IO pin keeps its own name
+    addPin(n.vNetPin[i].second, net, node,
+           (n.vNetPin[i].first == "PIN") ? std::string() : n.vNetPin[i].first);
   }
   net.setWeight(n.net_weight); 
 }

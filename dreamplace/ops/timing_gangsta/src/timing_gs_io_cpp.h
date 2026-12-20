@@ -201,6 +201,7 @@ private:
     /// @brief Create interface pointer arrays for NetlistDB
     /// @return true if successful, false otherwise
     ///
+    static bool name_port_nets();
     static bool create_interface_arrays();
 
 

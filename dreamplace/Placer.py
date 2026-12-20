@@ -22,6 +22,30 @@ import PlaceDB
 import Timer
 import NonLinearPlace
 import pdb
+import math
+
+
+def write_timing_report(params, placer):
+    """
+    @brief Record what the in-loop timer did, for a caller that asked for timing-driven placement.
+    A run whose timer never acted, or timed nothing, is wirelength-driven: it fails here.
+    """
+    if not params.timing_opt_flag or params.timer_engine not in ("gangsta", "heterosta"):
+        raise ValueError("timing_report_file needs timing_opt_flag and the gangsta or heterosta timer")
+    steps = placer.timing_steps
+    if not steps:
+        raise RuntimeError("timing-driven placement ran no timing step: it converged before "
+                           "iteration %d (timing_start_iteration)" % params.timing_start_iteration)
+    timing_op = placer.op_collections.timing_op
+    timing_op(placer.pos[0].data.clone())
+    final = timing_op.report_wns_tns()
+    values = [float(v) for v in (*steps[0], *final)]
+    if not all(math.isfinite(v) for v in values):
+        raise RuntimeError("timing-driven placement timed no constrained endpoint: check the SDC")
+    with open(params.timing_report_file, "w") as f:
+        f.write("steps %d\n" % len(steps))
+        for name, value in zip(("first_wns", "first_tns", "final_wns", "final_tns"), values):
+            f.write("%s %.9g\n" % (name, value))
 
 
 def place(params, learning_rate_value):
@@ -68,6 +92,9 @@ def place(params, learning_rate_value):
     metrics = placer(params, placedb, learning_rate_value)
     logging.info("non-linear placement takes %.2f seconds" %
                  (time.time() - tt))
+
+    if params.timing_report_file:
+        write_timing_report(params, placer)
 
     # write placement solution
     path = "%s/%s" % (params.result_dir, params.design_name())

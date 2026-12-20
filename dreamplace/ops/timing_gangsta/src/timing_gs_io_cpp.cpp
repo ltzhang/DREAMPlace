@@ -224,15 +224,16 @@ bool TimingGangstaIO::setupTiming(GangstaTimer& sta, PlaceDB& placedb, int argc,
 
 	// Seam C.4: build the GangSTA<->DREAMPlace pin permutation now that the graph is built.
 	if (!build_pin_maps(sta)) {
-		dreamplacePrint(kWARN, "Some DREAMPlace pins did not map to GangSTA pins; timing may be partial\n");
+		dreamplacePrint(kERROR, "Some DREAMPlace pins did not map to GangSTA pins\n");
+		return false;
 	}
 
 	// Read SDC constraints with enhanced error handling
 	if (!read_sdc_constraints_with_path(sta, sdc_path)) {
 		dreamplacePrint(kERROR, "SDC constraints reading failed for: %s\n", sdc_path.c_str());
-	} else {
-		dreamplacePrint(kINFO, "SDC constraints loaded successfully from: %s\n", sdc_path.c_str());
+		return false;
 	}
+	dreamplacePrint(kINFO, "SDC constraints loaded successfully from: %s\n", sdc_path.c_str());
 
 	return true;
 }
@@ -556,8 +557,43 @@ bool TimingGangstaIO::setup_net_data(PlaceDB& placedb) {
 	return true;
 }
 
+/// @brief Give each port's net the port's name. GangSTA's in-memory ingest calls a port by its net's
+/// name, and a DEF may name them apart (`- q[0] + NET n12`); the SDC and the pin map use the port.
+/// @return false when that is ambiguous: two ports on one net, or another net with the port's name
+bool TimingGangstaIO::name_port_nets() {
+	auto& net_names = g_netlist_data.net_names;
+	std::unordered_map<std::string, size_t> name2net;
+	name2net.reserve(net_names.size() * 2);
+	for (size_t n = 0; n < net_names.size(); ++n) name2net.emplace(net_names[n], n);
+	std::unordered_map<size_t, std::string> port_of_net;
+	for (size_t p = 0; p < g_netlist_data.pin_names.size(); ++p) {
+		const std::string& port = g_netlist_data.pin_names[p];
+		if (port.find(':') != std::string::npos) continue;
+		const size_t net = g_netlist_data.pin2net_map[p];
+		if (net >= net_names.size()) {
+			dreamplacePrint(kERROR, "port %s is on no net\n", port.c_str());
+			return false;
+		}
+		const auto first = port_of_net.emplace(net, port);
+		if (!first.second) {
+			dreamplacePrint(kERROR, "ports %s and %s share one net; GangSTA's in-memory netlist holds one port per net\n",
+					first.first->second.c_str(), port.c_str());
+			return false;
+		}
+		const auto taken = name2net.find(port);
+		if (taken != name2net.end() && taken->second != net) {
+			dreamplacePrint(kERROR, "port %s is not on the net of that name\n", port.c_str());
+			return false;
+		}
+		net_names[net] = port;
+	}
+	return true;
+}
+
 /// Create interface arrays for NetlistDB
 bool TimingGangstaIO::create_interface_arrays() {
+	if (!name_port_nets()) return false;
+
 	// Create const char* arrays for NetlistDB interface
 	g_netlist_data.cell_name_ptrs.reserve(g_netlist_data.cell_names.size());
 	g_netlist_data.cell_type_ptrs.reserve(g_netlist_data.cell_types.size());
@@ -633,7 +669,11 @@ bool TimingGangstaIO::build_pin_maps(GangstaTimer& sta) {
 	}
 
 	size_t unmatched_d = 0;
-	for (size_t d = 0; d < num_d; ++d) if (d2g_[d] < 0) ++unmatched_d;
+	for (size_t d = 0; d < num_d; ++d) {
+		if (d2g_[d] >= 0) continue;
+		if (++unmatched_d <= 8)
+			dreamplacePrint(kERROR, "pin %s has no GangSTA pin\n", g_netlist_data.pin_names[d].c_str());
+	}
 
 	// Unmatched GangSTA pins are library pins the netlist leaves unconnected (no net, no position).
 	dreamplacePrint(kINFO, "Pin permutation built: dreamplace=%zu gangsta=%zu mapped=%zu "

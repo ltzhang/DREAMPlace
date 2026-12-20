@@ -281,6 +281,14 @@
     "default" : 1,
     "required" : "required for timing-driven mode"
     },
+"timing_start_iteration" : {
+    "description" : "timing-driven net weighting acts every 15 iterations after this one",
+    "default" : 500
+    },
+"timing_report_file" : {
+    "description" : "write the timing steps taken and the first and final WNS/TNS in Liberty time units, one `name value` a line (gangsta, heterosta); the run fails when no timing step ran or nothing was constrained",
+    "default" : ""
+    },
 "max_net_weight" : {
     "description" : "maximum net weight in timing opt (negative for infinity)",
     "default" : "inf",

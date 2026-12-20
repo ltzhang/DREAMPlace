@@ -60,6 +60,8 @@ class NonLinearPlace(BasicPlace.BasicPlace):
         
         iteration = 0
         all_metrics = []
+        # (WNS, TNS) in Liberty time units of every in-loop timing step, for Placer's timing report.
+        self.timing_steps = []
         if params.timing_opt_flag:
             timing_op = self.op_collections.timing_op
             if params.timer_engine == "opentimer":
@@ -462,7 +464,7 @@ class NonLinearPlace(BasicPlace.BasicPlace):
                       # Perform timing-opt.
                     if params.global_place_flag and params.timing_opt_flag and \
                         params.enable_net_weighting and \
-                        iteration > 500 and iteration % 15 == 0:
+                        iteration > params.timing_start_iteration and iteration % 15 == 0:
                         # Take the timing operator from the operator collections.
                         cur_pos = self.pos[0].data.clone().cpu().numpy()
                         # The timing operator has already integrated timer as its
@@ -505,6 +507,7 @@ class NonLinearPlace(BasicPlace.BasicPlace):
                             logging.info("tns : %f, wns: %f",cur_metric.tns, cur_metric.wns)
                         else: # heterosta
                             cur_metric.wns, cur_metric.tns = timing_op.report_wns_tns()
+                            self.timing_steps.append((cur_metric.wns, cur_metric.tns))
                             cur_metric.tns /= (time_unit * 1e17)
                             cur_metric.wns /= (time_unit * 1e15)
                             logging.info("tns : %f, wns: %f",cur_metric.tns, cur_metric.wns)

@@ -54,7 +54,7 @@ std::shared_ptr<TimerWrapper> _timing_io_forward_heterosta(const pybind11::list&
             delete[] argv[i];
         }
         delete[] argv;
-        return nullptr;
+        throw std::runtime_error("GangSTA initialization failed");
     }
     
     // Use the new unified setupTiming function with DREAMPlace mappings
@@ -65,7 +65,8 @@ std::shared_ptr<TimerWrapper> _timing_io_forward_heterosta(const pybind11::list&
             delete[] argv[i];
         }
         delete[] argv;
-        return nullptr;
+        throw std::runtime_error("GangSTA timing setup failed (Liberty, netlist, pin map or SDC); "
+                                 "the log above names the step");
     }
     
     // Clean up arguments
